@@ -1,17 +1,11 @@
 #!/usr/bin/env node
 
-import { Server } from "@modelcontextprotocol/sdk/server/index.js"
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  ToolSchema,
-} from "@modelcontextprotocol/sdk/types.js"
 import fs from "fs/promises"
 import path from "path"
 import os from "os"
 import { z } from "zod"
-import { zodToJsonSchema } from "zod-to-json-schema"
 
 // Maximum number of search results to return
 const SEARCH_LIMIT = 200
@@ -115,29 +109,37 @@ async function validatePath(requestedPath: string): Promise<string> {
   }
 }
 
-// Schema definitions
-const ReadNotesArgsSchema = z.object({
-  paths: z.array(z.string()),
-})
+// Tool schemas (input/output) for high-level McpServer
+const ReadNotesInput = {
+  paths: z.array(z.string()).describe("Relative paths to notes within the vault root"),
+}
 
-const SearchNotesArgsSchema = z.object({
-  query: z.string(),
-})
+const ReadNotesOutput = {
+  results: z
+    .array(
+      z.object({
+        path: z.string().describe("Relative path from the vault root"),
+        ok: z.boolean(),
+        content: z.string().optional(),
+        error: z.string().optional(),
+      })
+    )
+    .describe("Per-note read result"),
+}
 
-const ToolInputSchema = ToolSchema.shape.inputSchema
-type ToolInput = z.infer<typeof ToolInputSchema>
+const SearchNotesInput = {
+  query: z.string().describe("Case-insensitive substring or regex to match note filenames"),
+}
 
-// Server setup
-const server = new Server(
-  {
-    name: "mcp-obsidian",
-    version: "1.0.0",
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  }
+const SearchNotesOutput = {
+  results: z.array(z.string()).describe("Relative paths to notes matching the query"),
+  total: z.number().describe("Total number of matches (before limit)"),
+}
+
+// High-level MCP server
+const mcp = new McpServer(
+  { name: "mcp-obsidian", version: "1.0.0" },
+  { capabilities: { tools: { listChanged: true }, resources: { listChanged: true } } }
 )
 
 /**
@@ -186,101 +188,120 @@ async function searchNotes(query: string): Promise<string[]> {
   return results
 }
 
-// Tool handlers
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return {
-    tools: [
-      {
-        name: "read_notes",
-        description:
-          "Read the contents of multiple notes. Each note's content is returned with its " +
-          "path as a reference. Failed reads for individual notes won't stop " +
-          "the entire operation. Reading too many at once may result in an error.",
-        inputSchema: zodToJsonSchema(ReadNotesArgsSchema) as ToolInput,
-      },
-      {
-        name: "search_notes",
-        description:
-          "Searches for a note by its name. The search " +
-          "is case-insensitive and matches partial names. " +
-          "Queries can also be a valid regex. Returns paths of the notes " +
-          "that match the query.",
-        inputSchema: zodToJsonSchema(SearchNotesArgsSchema) as ToolInput,
-      },
-    ],
+// Tools using high-level API with structured outputs
+mcp.registerTool(
+  "read_notes",
+  {
+    description:
+      "Read multiple notes by relative path from the vault root and return structured results.",
+    inputSchema: ReadNotesInput,
+    outputSchema: ReadNotesOutput,
+  },
+  async ({ paths }) => {
+    const results = await Promise.all(
+      paths.map(async (filePath: string) => {
+        try {
+          const validPath = await validatePath(
+            path.join(vaultDirectories[0], filePath)
+          )
+          const content = await fs.readFile(validPath, "utf-8")
+          return { path: filePath, ok: true, content }
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : String(error)
+          return { path: filePath, ok: false, error: errorMessage }
+        }
+      })
+    )
+
+    const structuredContent = { results }
+    return {
+      content: [{ type: "text", text: `Read ${results.length} notes` }],
+      structuredContent,
+    }
   }
+)
+
+mcp.registerTool(
+  "search_notes",
+  {
+    description:
+      "Search notes by filename (case-insensitive substring or regex). Returns relative paths.",
+    inputSchema: SearchNotesInput,
+    outputSchema: SearchNotesOutput,
+  },
+  async ({ query }) => {
+    const results = await searchNotes(query)
+    const limitedResults = results.slice(0, SEARCH_LIMIT)
+    const structuredContent = {
+      results: limitedResults,
+      total: results.length,
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            (limitedResults.length > 0
+              ? limitedResults.join("\n")
+              : "No matches found") +
+            (results.length > SEARCH_LIMIT
+              ? `\n\n... ${results.length - SEARCH_LIMIT} more results not shown.`
+              : ""),
+        },
+      ],
+      structuredContent,
+    }
+  }
+)
+
+// Resources: expose notes via a URI template obsidian://{root}/{path}
+const notesTemplate = new ResourceTemplate("obsidian://{root}/{path}", {
+  list: async () => {
+    const resources: Array<{ uri: string; name: string; mimeType?: string; description?: string }> = []
+    for (let i = 0; i < vaultDirectories.length; i++) {
+      const base = vaultDirectories[i]
+      async function walk(currentPath: string) {
+        const entries = await fs.readdir(currentPath, { withFileTypes: true })
+        for (const entry of entries) {
+          const fullPath = path.join(currentPath, entry.name)
+          try {
+            await validatePath(fullPath)
+          } catch {
+            continue
+          }
+          if (entry.isDirectory()) {
+            await walk(fullPath)
+            continue
+          }
+          if (entry.name.endsWith(".md")) {
+            const rel = fullPath.replace(base, "").replace(/^\/+/, "")
+            const uri = `obsidian://${i}/${encodeURIComponent(rel)}`
+            resources.push({ uri, name: entry.name, mimeType: "text/markdown", description: "Obsidian note" })
+          }
+        }
+      }
+      await walk(base)
+    }
+    return { resources }
+  },
 })
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  try {
-    const { name, arguments: args } = request.params
-
-    switch (name) {
-      case "read_notes": {
-        const parsed = ReadNotesArgsSchema.safeParse(args)
-        if (!parsed.success) {
-          throw new Error(`Invalid arguments for read_notes: ${parsed.error}`)
-        }
-        const results = await Promise.all(
-          parsed.data.paths.map(async (filePath: string) => {
-            try {
-              const validPath = await validatePath(
-                path.join(vaultDirectories[0], filePath)
-              )
-              const content = await fs.readFile(validPath, "utf-8")
-              return `${filePath}:\n${content}\n`
-            } catch (error) {
-              const errorMessage =
-                error instanceof Error ? error.message : String(error)
-              return `${filePath}: Error - ${errorMessage}`
-            }
-          })
-        )
-        return {
-          content: [{ type: "text", text: results.join("\n---\n") }],
-        }
-      }
-      case "search_notes": {
-        const parsed = SearchNotesArgsSchema.safeParse(args)
-        if (!parsed.success) {
-          throw new Error(`Invalid arguments for search_notes: ${parsed.error}`)
-        }
-        const results = await searchNotes(parsed.data.query)
-
-        const limitedResults = results.slice(0, SEARCH_LIMIT)
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                (limitedResults.length > 0
-                  ? limitedResults.join("\n")
-                  : "No matches found") +
-                (results.length > SEARCH_LIMIT
-                  ? `\n\n... ${
-                      results.length - SEARCH_LIMIT
-                    } more results not shown.`
-                  : ""),
-            },
-          ],
-        }
-      }
-      default:
-        throw new Error(`Unknown tool: ${name}`)
-    }
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error)
-    return {
-      content: [{ type: "text", text: `Error: ${errorMessage}` }],
-      isError: true,
-    }
+mcp.resource("obsidian-note", notesTemplate, { title: "Obsidian Note" }, async (uri, variables) => {
+  const rootIndex = Number(variables.root)
+  if (Number.isNaN(rootIndex) || rootIndex < 0 || rootIndex >= vaultDirectories.length) {
+    return { contents: [{ type: "text", uri: uri.toString(), text: "Invalid root index" }] }
   }
+  const relative = decodeURIComponent(String(variables.path))
+  const absolute = path.join(vaultDirectories[rootIndex], relative)
+  const validPath = await validatePath(absolute)
+  const text = await fs.readFile(validPath, "utf-8")
+  return { contents: [{ type: "text", uri: uri.toString(), text, mimeType: "text/markdown" }] }
 })
 
 // Start server
 async function runServer() {
   const transport = new StdioServerTransport()
-  await server.connect(transport)
+  await mcp.connect(transport)
   console.error("MCP Obsidian Server running on stdio")
   console.error("Allowed directories:", vaultDirectories)
 }
