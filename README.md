@@ -51,3 +51,50 @@ Optionally, you can add it to a file called `.vscode/mcp.json` in your workspace
   }
 }
 ```
+
+## What's new
+
+- Structured tool outputs compatible with MCP 1.x
+- Resources: browse and read notes via `obsidian://{root}/{path}` URIs
+- Upgraded `@modelcontextprotocol/sdk` to latest
+
+## Tools
+
+- `search_notes`
+  - Input: `{ "query": string }`
+  - Output (structured): `{ "results": string[], "total": number }`
+  - Notes: filename match (case-insensitive or regex), limited to 200 results
+
+- `read_notes`
+  - Input: `{ "paths": string[] }` (relative to the vault root)
+  - Output (structured): `{ "results": { path: string, ok: boolean, content?: string, error?: string }[] }`
+
+## Resources
+
+- Template: `obsidian://{root}/{path}`
+  - `root` is a zero-based index of the configured vault roots (currently one)
+  - `path` is a URL-encoded relative path to a `.md` file
+  - Reading returns `text/markdown` content
+
+### Example
+
+```text
+obsidian://0/Projects%2FExample.md
+```
+
+## Troubleshooting
+
+- Permission denied: hidden files
+  - Hidden paths (e.g., `.obsidian`) are blocked by default for safety
+  - Use non-hidden note locations or adjust the server if you trust the vault
+
+- Path outside allowed directories
+  - Ensure provided paths are relative to the vault root provided on startup
+
+- Large vaults performance
+  - Searches scan the filesystem; consider narrowing queries to reduce load
+
+## Security
+
+- Paths are validated, resolved via `realpath`, and must stay within the allowed vault directory
+- Symlinks pointing outside the vault are rejected
